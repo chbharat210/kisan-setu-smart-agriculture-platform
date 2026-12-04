@@ -7,7 +7,7 @@ import mongoose from 'mongoose';
 import authRoutes from './routes/authRoutes.js';
 import cropRoutes from './routes/cropRoutes.js';
 import advisoryRoutes from './routes/advisoryRoutes.js';
-import mandiRoutes from './routes/mandiRoutes.js';
+import mandiRoutes, { recalculateAllTrends } from './routes/mandiRoutes.js';
 import schemeRoutes from './routes/schemeRoutes.js';
 import expertRoutes from './routes/expertRoutes.js';
 import aiRoutes from './routes/aiRoutes.js';
@@ -21,7 +21,6 @@ app.use((req, res, next) => {
   next();
 });
 
-// CORS Configuration
 const allowedOrigins = [
   'http://localhost:5173',
   'https://kisan-setu-smart-agriculture-platform-1.onrender.com'
@@ -35,7 +34,6 @@ app.use(cors({
 
 app.use(express.json());
 
-// Health Check
 app.get('/api/health', (req, res) => {
   res.json({
     success: true,
@@ -43,31 +41,16 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-// Authentication Routes
 app.use('/api/auth', authRoutes);
-
-// Crop Routes
 app.use('/api/crops', cropRoutes);
-
-// Advisory Routes
 app.use('/api/advisory', advisoryRoutes);
-
-// Mandi Routes
 app.use('/api/mandi', mandiRoutes);
-
-// Government Scheme Routes
 app.use('/api/schemes', schemeRoutes);
-
-// Expert Question Routes
 app.use('/api/expert', expertRoutes);
-
-// AI Routes
 app.use('/api/ai', aiRoutes);
 
-// Server Configuration
 const PORT = process.env.PORT || 5001;
 
-// MongoDB Connection
 mongoose
   .connect(process.env.MONGO_URI)
   .then(() => {
@@ -75,6 +58,14 @@ mongoose
 
     app.listen(PORT, () => {
       console.log(`Kisan Setu server running on port ${PORT}`);
+
+      recalculateAllTrends()
+        .then((count) => {
+          console.log(`Recalculated trends for ${count} mandi records`);
+        })
+        .catch((error) => {
+          console.error('Mandi trend recalculation failed:', error);
+        });
     });
   })
   .catch((error) => {

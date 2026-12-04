@@ -30,7 +30,7 @@ const parseMarketDate = (value) => {
 };
 
 // Recalculate trends using the previous recorded date.
-const recalculateAllTrends = async () => {
+export const recalculateAllTrends = async () => {
   const records = await MandiPrice.find({})
     .sort({
       crop: 1,
