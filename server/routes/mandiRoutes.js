@@ -15,163 +15,195 @@ const parseMarketDate = (value) => {
 
   if (match) {
     const [, day, month, year] = match;
-
-    const date = new Date(
-      Date.UTC(Number(year), Number(month) - 1, Number(day))
-    );
-
-    if (
-      date.getUTCDate() !== Number(day) ||
-      date.getUTCMonth() !== Number(month) - 1 ||
-      date.getUTCFullYear() !== Number(year)
-    ) {
-      return null;
-    }
-
-    return date;
+    return new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
   }
 
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? null : date;
+
+  if (Number.isNaN(date.getTime())) return null;
+
+  return new Date(Date.UTC(
+    date.getUTCFullYear(),
+    date.getUTCMonth(),
+    date.getUTCDate()
+  ));
 };
 
-// Calculate trend using the previous recorded market price.
-const calculateTrend = async ({
-  crop,
-  market,
-  state,
-  variety,
-  modalPrice,
-  priceDate
-}) => {
-  const previousPrice = await MandiPrice.findOne({
-    crop,
-    market,
-    state,
-    variety,
-    priceDate: { $lt: priceDate }
-  })
-    .sort({ priceDate: -1 })
-    .select('modalPrice')
+// Recalculate trends using the previous recorded date.
+const recalculateAllTrends = async () => {
+  const records = await MandiPrice.find({})
+    .sort({
+      crop: 1,
+      market: 1,
+      state: 1,
+      variety: 1,
+      priceDate: 1
+    })
     .lean();
 
-  if (!previousPrice) {
-    return 'stable';
-  }
-
-  if (modalPrice > previousPrice.modalPrice) {
-    return 'up';
-  }
-
-  if (modalPrice < previousPrice.modalPrice) {
-    return 'down';
-  }
-
-  return 'stable';
-};
-
-// Convert official government records into database operations.
-const buildOperations = async (records) => {
-  const operations = [];
+  const groups = new Map();
 
   for (const record of records) {
-    const crop = record.commodity?.trim();
-    const market = record.market?.trim();
-    const state = record.state?.trim();
+    const groupKey = [
+      record.crop,
+      record.market,
+      record.state,
+      record.variety
+    ].join('|');
 
-    const minPrice = Number(record.min_price);
-    const maxPrice = Number(record.max_price);
-    const modalPrice = Number(record.modal_price);
-
-    const priceDate = parseMarketDate(record.arrival_date);
-
-    if (
-      !crop ||
-      !market ||
-      !state ||
-      !priceDate ||
-      !Number.isFinite(minPrice) ||
-      !Number.isFinite(maxPrice) ||
-      !Number.isFinite(modalPrice) ||
-      minPrice < 0 ||
-      maxPrice < minPrice ||
-      modalPrice < minPrice ||
-      modalPrice > maxPrice
-    ) {
-      continue;
+    if (!groups.has(groupKey)) {
+      groups.set(groupKey, new Map());
     }
 
-    const variety = record.variety?.trim() || 'Common';
+    const dateKey = new Date(record.priceDate)
+      .toISOString()
+      .slice(0, 10);
 
-    const trend = await calculateTrend({
-      crop,
-      market,
-      state,
-      variety,
-      modalPrice,
-      priceDate
-    });
+    const dates = groups.get(groupKey);
 
-    operations.push({
-      updateOne: {
-        filter: {
-          crop,
-          market,
-          state,
-          variety,
-          priceDate
-        },
-        update: {
-          $set: {
+    if (!dates.has(dateKey)) {
+      dates.set(dateKey, []);
+    }
+
+    dates.get(dateKey).push(record);
+  }
+
+  const operations = [];
+
+  for (const dates of groups.values()) {
+    const sortedDates = [...dates.keys()].sort();
+
+    let previousAverage = null;
+
+    for (const dateKey of sortedDates) {
+      const dayRecords = dates.get(dateKey);
+
+      const average =
+        dayRecords.reduce(
+          (sum, record) => sum + Number(record.modalPrice || 0),
+          0
+        ) / dayRecords.length;
+
+      let trend = 'no-history';
+
+      if (previousAverage !== null) {
+        if (average > previousAverage) {
+          trend = 'up';
+        } else if (average < previousAverage) {
+          trend = 'down';
+        } else {
+          trend = 'stable';
+        }
+      }
+
+      for (const record of dayRecords) {
+        operations.push({
+          updateOne: {
+            filter: { _id: record._id },
+            update: { $set: { trend } }
+          }
+        });
+      }
+
+      previousAverage = average;
+    }
+  }
+
+  for (let i = 0; i < operations.length; i += 1000) {
+    await MandiPrice.bulkWrite(operations.slice(i, i + 1000));
+  }
+
+  return operations.length;
+};
+
+// Convert government records into database operations.
+const buildOperations = (records) => {
+  return records
+    .map((record) => {
+      const priceDate = parseMarketDate(record.arrival_date);
+
+      const minPrice = Number(record.min_price);
+      const maxPrice = Number(record.max_price);
+      const modalPrice = Number(record.modal_price);
+
+      if (
+        !priceDate ||
+        !record.commodity ||
+        !record.market ||
+        !record.state ||
+        !Number.isFinite(minPrice) ||
+        !Number.isFinite(maxPrice) ||
+        !Number.isFinite(modalPrice)
+      ) {
+        return null;
+      }
+
+      const crop = String(record.commodity).trim();
+      const market = String(record.market).trim();
+      const state = String(record.state).trim();
+      const variety = String(record.variety || 'Common').trim();
+
+      return {
+        updateOne: {
+          filter: {
             crop,
             market,
             state,
             variety,
-            minPrice,
-            maxPrice,
-            modalPrice,
-            unit: '₹/Quintal',
-            trend,
             priceDate
-          }
-        },
-        upsert: true
-      }
-    });
-  }
-
-  return operations;
+          },
+          update: {
+            $set: {
+              crop,
+              market,
+              state,
+              variety,
+              minPrice,
+              maxPrice,
+              modalPrice,
+              unit: '₹/Quintal',
+              priceDate
+            },
+            $setOnInsert: {
+              trend: 'no-history'
+            }
+          },
+          upsert: true
+        }
+      };
+    })
+    .filter(Boolean);
 };
 
-// Save official government records into MongoDB.
+// Save records in batches and recalculate trends.
 const saveMandiRecords = async (records) => {
-  const operations = await buildOperations(records);
+  let savedCount = 0;
 
-  if (operations.length === 0) {
-    return {
-      received: records.length,
-      processed: 0,
-      inserted: 0,
-      updated: 0
-    };
+  const operations = buildOperations(records);
+
+  for (let i = 0; i < operations.length; i += 1000) {
+    const batch = operations.slice(i, i + 1000);
+    const result = await MandiPrice.bulkWrite(batch, {
+      ordered: false
+    });
+
+    savedCount +=
+      (result.upsertedCount || 0) +
+      (result.modifiedCount || 0);
   }
 
-  const result = await MandiPrice.bulkWrite(operations, {
-    ordered: false
-  });
+  await recalculateAllTrends();
 
-  return {
-    received: records.length,
-    processed: operations.length,
-    inserted: result.upsertedCount,
-    updated: result.modifiedCount
-  };
+  return savedCount;
 };
 
-// GET all mandi prices
+// GET all mandi prices.
 router.get('/', authMiddleware, async (req, res) => {
   try {
-    const prices = await MandiPrice.find().sort({ priceDate: -1 });
+    const prices = await MandiPrice.find({})
+      .sort({ priceDate: -1, crop: 1 })
+      .lean();
+
     res.json(prices);
   } catch (error) {
     console.error('Get mandi prices error:', error);
@@ -181,127 +213,31 @@ router.get('/', authMiddleware, async (req, res) => {
   }
 });
 
-// IMPORT official government mandi prices directly
-router.post('/sync', authMiddleware, async (req, res) => {
+// GET available crops.
+router.get('/crops', authMiddleware, async (req, res) => {
   try {
-    const apiKey = process.env.DATA_GOV_API_KEY;
-
-    if (!apiKey) {
-      return res.status(500).json({
-        message: 'DATA_GOV_API_KEY is not configured.'
-      });
-    }
-
-    const url = new URL(
-      `https://api.data.gov.in/resource/${RESOURCE_ID}`
-    );
-
-    url.searchParams.set('api-key', apiKey);
-    url.searchParams.set('format', 'json');
-    url.searchParams.set('limit', '1000');
-    url.searchParams.set('offset', '0');
-
-    const response = await fetch(url);
-
-    if (!response.ok) {
-      console.error('Government API status:', response.status);
-
-      return res.status(502).json({
-        message: `Government data API returned status ${response.status}.`
-      });
-    }
-
-    const payload = await response.json();
-
-    if (!Array.isArray(payload.records)) {
-      return res.status(502).json({
-        message: 'Government API did not return mandi records.'
-      });
-    }
-
-    const result = await saveMandiRecords(payload.records);
-
-    res.json({
-      message: 'Government mandi data sync completed.',
-      ...result
-    });
+    const crops = await MandiPrice.distinct('crop');
+    res.json(crops.sort());
   } catch (error) {
-    console.error('Mandi sync error:', error);
-
     res.status(500).json({
-      message: 'Failed to sync government mandi prices.'
+      message: 'Failed to fetch crops.'
     });
   }
 });
 
-// RECEIVE official records from Mac sync script or GitHub Actions
-router.post('/sync-from-github', async (req, res) => {
+// GET available states.
+router.get('/states', authMiddleware, async (req, res) => {
   try {
-    const secret = process.env.MANDI_SYNC_SECRET;
-    const suppliedSecret = req.headers['x-mandi-sync-secret'];
-
-    if (!secret || suppliedSecret !== secret) {
-      return res.status(401).json({
-        message: 'Unauthorized.'
-      });
-    }
-
-    const records = req.body?.records;
-
-    if (!Array.isArray(records)) {
-      return res.status(400).json({
-        message: 'Invalid mandi records.'
-      });
-    }
-
-    const result = await saveMandiRecords(records);
-
-    res.json({
-      message: 'Government mandi prices uploaded successfully.',
-      ...result
-    });
+    const states = await MandiPrice.distinct('state');
+    res.json(states.sort());
   } catch (error) {
-    console.error('Mandi upload error:', error);
-
     res.status(500).json({
-      message: 'Mandi upload failed.'
+      message: 'Failed to fetch states.'
     });
   }
 });
 
-// GET mandi prices by crop
-router.get('/crop/:crop', authMiddleware, async (req, res) => {
-  try {
-    const prices = await MandiPrice.find({
-      crop: { $regex: req.params.crop, $options: 'i' }
-    }).sort({ priceDate: -1 });
-
-    res.json(prices);
-  } catch (error) {
-    console.error('Crop mandi prices error:', error);
-    res.status(500).json({
-      message: 'Failed to fetch crop prices.'
-    });
-  }
-});
-
-// GET mandi prices by state
-router.get('/state/:state', authMiddleware, async (req, res) => {
-  try {
-    const prices = await MandiPrice.find({
-      state: { $regex: req.params.state, $options: 'i' }
-    }).sort({ priceDate: -1 });
-
-    res.json(prices);
-  } catch (error) {
-    console.error('State mandi prices error:', error);
-    res.status(500).json({
-      message: 'Failed to fetch state prices.'
-    });
-  }
-});
-
-// ADD a mandi price
+// MANUAL PRICE ENTRY.
 router.post('/', authMiddleware, async (req, res) => {
   try {
     const {
@@ -312,7 +248,6 @@ router.post('/', authMiddleware, async (req, res) => {
       minPrice,
       maxPrice,
       modalPrice,
-      unit,
       priceDate
     } = req.body;
 
@@ -322,63 +257,76 @@ router.post('/', authMiddleware, async (req, res) => {
       !state ||
       minPrice === undefined ||
       maxPrice === undefined ||
-      modalPrice === undefined
+      modalPrice === undefined ||
+      !priceDate
     ) {
       return res.status(400).json({
-        message: 'Crop, market, state and price details are required.'
+        message: 'Please provide all required mandi price fields.'
       });
     }
 
-    const cleanCrop = crop.trim();
-    const cleanMarket = market.trim();
-    const cleanState = state.trim();
-    const cleanVariety = variety?.trim() || 'Common';
-    const cleanPriceDate = priceDate || new Date();
+    const parsedDate = parseMarketDate(priceDate);
 
-    const trend = await calculateTrend({
-      crop: cleanCrop,
-      market: cleanMarket,
-      state: cleanState,
-      variety: cleanVariety,
-      modalPrice: Number(modalPrice),
-      priceDate: new Date(cleanPriceDate)
-    });
+    if (!parsedDate) {
+      return res.status(400).json({
+        message: 'Invalid price date.'
+      });
+    }
 
-    const mandiPrice = await MandiPrice.create({
-      crop: cleanCrop,
-      market: cleanMarket,
-      state: cleanState,
-      variety: cleanVariety,
-      minPrice,
-      maxPrice,
-      modalPrice,
-      unit: unit || '₹/Quintal',
-      trend,
-      priceDate: cleanPriceDate
-    });
+    const price = await MandiPrice.findOneAndUpdate(
+      {
+        crop: crop.trim(),
+        market: market.trim(),
+        state: state.trim(),
+        variety: (variety || 'Common').trim(),
+        priceDate: parsedDate
+      },
+      {
+        $set: {
+          crop: crop.trim(),
+          market: market.trim(),
+          state: state.trim(),
+          variety: (variety || 'Common').trim(),
+          minPrice: Number(minPrice),
+          maxPrice: Number(maxPrice),
+          modalPrice: Number(modalPrice),
+          unit: '₹/Quintal',
+          priceDate: parsedDate
+        }
+      },
+      {
+        new: true,
+        upsert: true,
+        runValidators: true
+      }
+    );
+
+    await recalculateAllTrends();
 
     res.status(201).json({
-      message: 'Mandi price added successfully.',
-      price: mandiPrice
+      message: 'Mandi price saved successfully.',
+      price
     });
   } catch (error) {
-    console.error('Add mandi price error:', error);
+    console.error('Save mandi price error:', error);
     res.status(500).json({
-      message: 'Failed to add mandi price.'
+      message: 'Failed to save mandi price.'
     });
   }
 });
 
-// DELETE a mandi price
+// DELETE a mandi price.
 router.delete('/:id', authMiddleware, async (req, res) => {
   try {
-    const price = await MandiPrice.findByIdAndDelete(req.params.id);
+    const deleted = await MandiPrice.findByIdAndDelete(req.params.id);
 
-    if (!price) {
+    if (!deleted) {
       return res.status(404).json({
         message: 'Mandi price not found.'
       });
     }
+
+    await recalculateAllTrends();
 
     res.json({
       message: 'Mandi price deleted successfully.'
@@ -387,6 +335,86 @@ router.delete('/:id', authMiddleware, async (req, res) => {
     console.error('Delete mandi price error:', error);
     res.status(500).json({
       message: 'Failed to delete mandi price.'
+    });
+  }
+});
+
+// Sync directly from data.gov.in.
+router.post('/sync', authMiddleware, async (req, res) => {
+  try {
+    const apiKey = process.env.DATA_GOV_API_KEY;
+
+    if (!apiKey) {
+      return res.status(500).json({
+        message: 'Government API key is not configured.'
+      });
+    }
+
+    const url = new URL(
+      `https://api.data.gov.in/resource/${RESOURCE_ID}`
+    );
+
+    url.searchParams.set('api-key', apiKey);
+    url.searchParams.set('format', 'json');
+    url.searchParams.set('limit', '1000');
+
+    const response = await fetch(url);
+
+    if (!response.ok) {
+      throw new Error(`Government API returned ${response.status}`);
+    }
+
+    const data = await response.json();
+    const records = data.records || [];
+
+    const savedCount = await saveMandiRecords(records);
+
+    res.json({
+      message: 'Government mandi prices synced successfully.',
+      fetched: records.length,
+      saved: savedCount
+    });
+  } catch (error) {
+    console.error('Mandi sync error:', error);
+    res.status(500).json({
+      message: 'Failed to sync government mandi prices.'
+    });
+  }
+});
+
+// Receive official records from the local Python sync script.
+router.post('/sync-from-github', async (req, res) => {
+  try {
+    const secret = req.headers['x-sync-secret'];
+
+    if (
+      !process.env.MANDI_SYNC_SECRET ||
+      secret !== process.env.MANDI_SYNC_SECRET
+    ) {
+      return res.status(401).json({
+        message: 'Unauthorized sync request.'
+      });
+    }
+
+    const { records } = req.body;
+
+    if (!Array.isArray(records)) {
+      return res.status(400).json({
+        message: 'Records must be an array.'
+      });
+    }
+
+    const savedCount = await saveMandiRecords(records);
+
+    res.json({
+      message: 'Mandi records uploaded successfully.',
+      received: records.length,
+      saved: savedCount
+    });
+  } catch (error) {
+    console.error('Mandi upload error:', error);
+    res.status(500).json({
+      message: 'Failed to upload mandi records.'
     });
   }
 });

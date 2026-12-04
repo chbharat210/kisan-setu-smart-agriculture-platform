@@ -44,8 +44,8 @@ const mandiPriceSchema = new mongoose.Schema(
     },
     trend: {
       type: String,
-      enum: ['up', 'down', 'stable'],
-      default: 'stable'
+      enum: ['up', 'down', 'stable', 'no-history'],
+      default: 'no-history'
     },
     priceDate: {
       type: Date,
@@ -57,7 +57,8 @@ const mandiPriceSchema = new mongoose.Schema(
   }
 );
 
-const MandiPrice = mongoose.models.MandiPrice ||
+const MandiPrice =
+  mongoose.models.MandiPrice ||
   mongoose.model('MandiPrice', mandiPriceSchema);
 
 export default MandiPrice;
