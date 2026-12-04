@@ -1,9 +1,11 @@
 
 import json
+import os
+import sys
+import time
 import urllib.parse
 import urllib.request
 import urllib.error
-import getpass
 
 RESOURCE_ID = "9ef84268-d588-465a-a308-a864a43d0070"
 
@@ -18,6 +20,7 @@ BACKEND_URL = (
 
 LIMIT = 1000
 BATCH_SIZE = 200
+MAX_RETRIES = 3
 
 
 def fetch_page(api_key, offset):
@@ -56,15 +59,28 @@ def upload_batch(records, secret):
         return json.loads(response.read().decode("utf-8"))
 
 
-def main():
-    print("Kisan Setu - Government Mandi Price Sync")
+def retry_operation(operation, *args):
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            return operation(*args)
+        except Exception:
+            if attempt == MAX_RETRIES:
+                raise
 
-    api_key = getpass.getpass("Enter data.gov.in API key: ")
-    secret = getpass.getpass("Enter MANDI_SYNC_SECRET: ")
+            print(f"Attempt {attempt} failed. Retrying...")
+            time.sleep(attempt * 5)
+
+
+def main():
+    print("Kisan Setu - Automatic Government Mandi Price Sync")
+
+    api_key = os.environ.get("DATA_GOV_API_KEY")
+    secret = os.environ.get("MANDI_SYNC_SECRET")
 
     if not api_key or not secret:
-        print("Error: Both secrets are required.")
-        return
+        raise RuntimeError(
+            "DATA_GOV_API_KEY or MANDI_SYNC_SECRET is missing."
+        )
 
     offset = 0
     total_uploaded = 0
@@ -72,10 +88,11 @@ def main():
     while True:
         print(f"\nFetching records from offset {offset}...")
 
-        data = fetch_page(api_key, offset)
+        data = retry_operation(fetch_page, api_key, offset)
         records = data.get("records", [])
 
         if not records:
+            print("No more records available.")
             break
 
         print(f"Fetched {len(records)} records.")
@@ -83,13 +100,13 @@ def main():
         for start in range(0, len(records), BATCH_SIZE):
             batch = records[start:start + BATCH_SIZE]
 
-            result = upload_batch(batch, secret)
+            result = retry_operation(upload_batch, batch, secret)
 
             processed = result.get("processed", 0)
             total_uploaded += processed
 
             print(
-                f"Uploaded: {processed} records | "
+                f"Uploaded: {processed} | "
                 f"Total processed: {total_uploaded}"
             )
 
@@ -105,8 +122,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except urllib.error.HTTPError as error:
-        print(f"\nHTTP Error: {error.code}")
-        print(error.read().decode("utf-8"))
     except Exception as error:
         print(f"\nSync failed: {error}")
+        sys.exit(1)
