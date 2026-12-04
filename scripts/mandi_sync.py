@@ -20,7 +20,7 @@ BACKEND_URL = (
 
 LIMIT = 1000
 BATCH_SIZE = 200
-MAX_RETRIES = 3
+MAX_RETRIES = 5
 
 
 def fetch_page(api_key, offset):
@@ -55,7 +55,7 @@ def upload_batch(records, secret):
         method="POST"
     )
 
-    with urllib.request.urlopen(request, timeout=120) as response:
+    with urllib.request.urlopen(request, timeout=180) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -68,7 +68,7 @@ def retry_operation(operation, *args):
                 raise
 
             print(f"Attempt {attempt} failed. Retrying...")
-            time.sleep(attempt * 5)
+            time.sleep(min(15 * (2 ** (attempt - 1)), 60))
 
 
 def main():
